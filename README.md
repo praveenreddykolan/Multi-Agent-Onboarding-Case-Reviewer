@@ -75,28 +75,54 @@ In `ALWAYS_HUMAN` mode, every case ends up **Waiting for reviewer**.
 
 ## Architecture
 
+```mermaid
+flowchart TB
+  subgraph Browser["Browser · client/ (React 19 + Vite)"]
+    UI["Case list · Case detail<br/>Timeline · Trace · Recommendation<br/>Approve / Reject / Request info"]
+  end
+
+  subgraph Server["server/ (Express 5)"]
+    Routes["routes/<br/>zod validation · error handler"]
+    Service["CaseService<br/>create · edit · human decision"]
+    Sup["Supervisor · rules, not AI<br/>parallel dispatch · retries · timeouts"]
+    Routing["routingPolicy<br/>APPLY or REFER_TO_HUMAN"]
+    Trace["TraceWriter<br/>save, then broadcast"]
+    subgraph Agents["AI agents · recommend only, no DB access"]
+      Doc["Document agent"]
+      Id["Identity agent"]
+      Risk["Risk agent"]
+      Rec["Recommendation agent<br/>reads agent outputs only"]
+    end
+    LLM["LLMProvider → MockLLM<br/>deterministic, no API key"]
+    Store["SqliteReviewStore"]
+  end
+
+  DB[("SQLite · data/app.db<br/>cases · runs · agent_results<br/>run_events · human_actions")]
+  Shared["shared/<br/>zod schemas + TS types"]
+
+  UI -- "REST /api, polls while running" --> Routes
+  Routes --> Service
+  Routes -- "start review" --> Sup
+  Sup -- "in parallel, up to 3 attempts" --> Doc & Id & Risk
+  Sup -- "3 results only" --> Rec
+  Sup --> Routing
+  Doc & Id & Risk & Rec -. "summary / rationale text" .-> LLM
+  Sup -- "only writer of case status" --> Store
+  Sup --> Trace --> Store
+  Service --> Store
+  Store --> DB
+  Shared -. "same types + validation" .- UI
+  Shared -. "same types + validation" .- Routes
+
+  classDef ai fill:#efe9fb,stroke:#6941c6,color:#1c2230
+  classDef rules fill:#e5f4eb,stroke:#1d7a46,color:#1c2230
+  classDef store fill:#e5effa,stroke:#1f5fa8,color:#1c2230
+  class Doc,Id,Risk,Rec,LLM ai
+  class Sup,Routing,Trace rules
+  class DB,Store store
 ```
-┌──────────────────────────── client/ (React + Vite) ───────────────────────────┐
-│  Case list ── Case detail: Run review · Timeline · Trace · Recommendation ·    │
-│                            Approve / Reject / Request info                     │
-│  TanStack Query; polls run + trace every 600 ms while a review is running      │
-└───────────────────────────────────┬───────────────────────────────────────────┘
-                                    │ /api (JSON; Vite proxies to :4000)
-┌───────────────────────────────────▼───────── server/ (Express) ───────────────┐
-│ routes/        zod-validated handlers → { error: { code, message, details } } │
-│ services/      CaseService: create, edit, human decision                       │
-│ orchestration/ Supervisor (rules, not AI) · routingPolicy · TraceWriter        │
-│ agents/        document · identity · risk · recommendation                     │
-│ llm/           LLMProvider interface · MockLLM (deterministic, no key)         │
-│ db/            SQLite: cases, runs, agent_results, run_events, human_actions   │
-│ config.ts      environment validated with zod at startup                       │
-└───────────────────────────────────┬───────────────────────────────────────────┘
-                                    │
-┌───────────────────────────────────▼───────── shared/ ─────────────────────────┐
-│ zod schemas + inferred TS types: case, agent result, recommendation,          │
-│ run, routing decision, trace event, API requests/responses                     │
-└────────────────────────────────────────────────────────────────────────────────┘
-```
+
+<sub>Purple: AI (reports and recommends only). Green: rule-based supervisor code, the only part that changes a case. Blue: storage. Image versions for slides: [`docs/diagrams/`](docs/diagrams/).</sub>
 
 Main design choices:
 
@@ -210,21 +236,45 @@ SUBMITTED ──review──▶ IN_REVIEW ──┬──▶ AWAITING_HUMAN ─�
 
 ### One review run
 
-```
-POST /api/cases/:id/reviews { mode? }
- └─ Supervisor.start
-     ├─ check: case exists and is SUBMITTED or AWAITING_HUMAN   (else 404 / 409)
-     ├─ create run, trace: run.started, supervisor.plan
-     ├─ case → IN_REVIEW                       (a second review on the same case is refused)
-     ├─ document ┐
-     ├─ identity ├─ in parallel; each attempt has a 10 s timeout;
-     ├─ risk     ┘  up to 2 retries (250 ms, 500 ms); every attempt saved
-     ├─ recommendation agent (specialist results only)
-     ├─ routeRecommendation(recommendation, mode)  → APPLY | REFER_TO_HUMAN
-     ├─ apply by rule, or case → AWAITING_HUMAN
-     └─ trace: case.updated, run.completed
+```mermaid
+sequenceDiagram
+  autonumber
+  actor R as Reviewer
+  participant UI as React UI
+  participant API as Express API
+  participant S as Supervisor (rules)
+  participant A as Document · Identity · Risk (AI)
+  participant Rec as Recommendation (AI)
+  participant DB as SQLite
+
+  R->>UI: Run review (mode)
+  UI->>API: POST /api/cases/:id/reviews
+  API->>S: start(caseId, mode)
+  S->>DB: create run · case → IN_REVIEW · trace
+  API-->>UI: 202 Accepted (runId)
+  par three agents in parallel
+    S->>A: run(case), 10 s timeout per attempt
+    A-->>S: AgentResult, or ERROR → retry (max 2)
+  end
+  S->>DB: save every attempt + trace events
+  S->>Rec: run(the 3 results only)
+  Rec-->>S: recommendation + rationale
+  S->>S: routeRecommendation(recommendation, mode)
+  alt EXCEPTIONS_ONLY and routine (clean approve / request info)
+    S->>DB: apply by rule → DECIDED or NEEDS_INFO
+  else ALWAYS_HUMAN, or any exception
+    S->>DB: case → AWAITING_HUMAN
+  end
+  loop every 600 ms while running
+    UI->>API: GET /api/runs/:runId and /trace
+  end
+  R->>UI: Approve / Reject / Request info
+  UI->>API: POST /api/cases/:id/decision
+  API->>DB: case DECIDED by human reviewer
 ```
 
+- **Before starting:** the case must exist (else 404) and be `SUBMITTED` or `AWAITING_HUMAN` (else 409). The move to `IN_REVIEW` happens before the API replies, so a second review of the same case is refused.
+- **Each agent attempt** has a 10 s timeout. A failed attempt is retried up to 2 times (after 250 ms, then 500 ms), and every attempt is saved.
 - **Agent keeps failing:** after all retries the recommendation is `AGENT_ERROR`, so the case is **referred to a person** in both modes.
 - **Review itself breaks:** the run is marked `FAILED` and the case still goes to `AWAITING_HUMAN`.
 - **Server restart mid-review:** on startup, any review still marked running is marked `FAILED` and its case is referred to a person, so nothing stays stuck "in review".

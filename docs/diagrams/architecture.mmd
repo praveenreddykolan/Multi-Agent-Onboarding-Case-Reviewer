@@ -1,0 +1,44 @@
+flowchart TB
+  subgraph Browser["Browser · client/ (React 19 + Vite)"]
+    UI["Case list · Case detail<br/>Timeline · Trace · Recommendation<br/>Approve / Reject / Request info"]
+  end
+
+  subgraph Server["server/ (Express 5)"]
+    Routes["routes/<br/>zod validation · error handler"]
+    Service["CaseService<br/>create · edit · human decision"]
+    Sup["Supervisor · rules, not AI<br/>parallel dispatch · retries · timeouts"]
+    Routing["routingPolicy<br/>APPLY or REFER_TO_HUMAN"]
+    Trace["TraceWriter<br/>save, then broadcast"]
+    subgraph Agents["AI agents · recommend only, no DB access"]
+      Doc["Document agent"]
+      Id["Identity agent"]
+      Risk["Risk agent"]
+      Rec["Recommendation agent<br/>reads agent outputs only"]
+    end
+    LLM["LLMProvider → MockLLM<br/>deterministic, no API key"]
+    Store["SqliteReviewStore"]
+  end
+
+  DB[("SQLite · data/app.db<br/>cases · runs · agent_results<br/>run_events · human_actions")]
+  Shared["shared/<br/>zod schemas + TS types"]
+
+  UI -- "REST /api, polls while running" --> Routes
+  Routes --> Service
+  Routes -- "start review" --> Sup
+  Sup -- "in parallel, up to 3 attempts" --> Doc & Id & Risk
+  Sup -- "3 results only" --> Rec
+  Sup --> Routing
+  Doc & Id & Risk & Rec -. "summary / rationale text" .-> LLM
+  Sup -- "only writer of case status" --> Store
+  Sup --> Trace --> Store
+  Service --> Store
+  Store --> DB
+  Shared -. "same types + validation" .- UI
+  Shared -. "same types + validation" .- Routes
+
+  classDef ai fill:#efe9fb,stroke:#6941c6,color:#1c2230
+  classDef rules fill:#e5f4eb,stroke:#1d7a46,color:#1c2230
+  classDef store fill:#e5effa,stroke:#1f5fa8,color:#1c2230
+  class Doc,Id,Risk,Rec,LLM ai
+  class Sup,Routing,Trace rules
+  class DB,Store store

@@ -1,0 +1,34 @@
+sequenceDiagram
+  autonumber
+  actor R as Reviewer
+  participant UI as React UI
+  participant API as Express API
+  participant S as Supervisor (rules)
+  participant A as Document · Identity · Risk (AI)
+  participant Rec as Recommendation (AI)
+  participant DB as SQLite
+
+  R->>UI: Run review (mode)
+  UI->>API: POST /api/cases/:id/reviews
+  API->>S: start(caseId, mode)
+  S->>DB: create run · case → IN_REVIEW · trace
+  API-->>UI: 202 Accepted (runId)
+  par three agents in parallel
+    S->>A: run(case), 10 s timeout per attempt
+    A-->>S: AgentResult, or ERROR → retry (max 2)
+  end
+  S->>DB: save every attempt + trace events
+  S->>Rec: run(the 3 results only)
+  Rec-->>S: recommendation + rationale
+  S->>S: routeRecommendation(recommendation, mode)
+  alt EXCEPTIONS_ONLY and routine (clean approve / request info)
+    S->>DB: apply by rule → DECIDED or NEEDS_INFO
+  else ALWAYS_HUMAN, or any exception
+    S->>DB: case → AWAITING_HUMAN
+  end
+  loop every 600 ms while running
+    UI->>API: GET /api/runs/:runId and /trace
+  end
+  R->>UI: Approve / Reject / Request info
+  UI->>API: POST /api/cases/:id/decision
+  API->>DB: case DECIDED by human reviewer
