@@ -1,0 +1,22 @@
+{
+  "name": "onboarding-case-reviewer",
+  "private": true,
+  "workspaces": [
+    "shared",
+    "server",
+    "client"
+  ],
+  "scripts": {
+    "build:shared": "npm run build -w @app/shared",
+    "predev": "npm run build:shared",
+    "dev": "concurrently -n shared,server,client -c magenta,blue,green \"npm run dev -w @app/shared\" \"npm run dev -w server\" \"npm run dev -w client\"",
+    "build": "npm run build:shared && npm run build -w server && npm run build -w client",
+    "typecheck": "npm run build:shared && npm run typecheck -w server && npm run typecheck -w client",
+    "db:seed": "npm run build:shared && npm run db:seed -w server",
+    "db:reset": "npm run build:shared && npm run db:reset -w server",
+    "test": "npm run build:shared && npm test -w @app/shared && npm test -w server && npm test -w client"
+  },
+  "devDependencies": {
+    "concurrently": "^9.2.1"
+  }
+}
